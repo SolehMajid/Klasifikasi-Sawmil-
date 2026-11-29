@@ -1,6 +1,7 @@
 import io
 import logging
 import os
+import tempfile
 
 import librosa
 import numpy as np
@@ -11,6 +12,31 @@ from flask import Blueprint, render_template, request
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_REQUEST_OVERHEAD_BYTES = 64 * 1024
 ALLOWED_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
+
+
+def _load_audio_bytes(audio_bytes, extension, sample_rate):
+    """Muat byte audio dari memori; fallback ke file sementara jika decoder butuh path."""
+    try:
+        audio, _ = librosa.load(
+            io.BytesIO(audio_bytes), sr=sample_rate, mono=True
+        )
+        return audio
+    except Exception:
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                suffix=extension, delete=False
+            ) as tmp_file:
+                tmp_file.write(audio_bytes)
+                tmp_path = tmp_file.name
+            audio, _ = librosa.load(tmp_path, sr=sample_rate, mono=True)
+            return audio
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 
 def create_upload_blueprint(
@@ -65,9 +91,7 @@ def create_upload_blueprint(
             ), 413
 
         try:
-            audio, _ = librosa.load(
-                io.BytesIO(audio_bytes), sr=sample_rate, mono=True
-            )
+            audio = _load_audio_bytes(audio_bytes, extension, sample_rate)
         except Exception:
             logging.exception("Gagal membaca audio yang diunggah")
             return render_template(
@@ -83,20 +107,29 @@ def create_upload_blueprint(
             ), 400
 
         probabilities = []
-        for start in range(0, len(audio) - window_samples + 1, hop_samples):
+        non_silent_indices = []
+        feature_rows = []
+        for idx, start in enumerate(
+            range(0, len(audio) - window_samples + 1, hop_samples)
+        ):
             window = audio[start:start + window_samples]
             features, _, is_silent = feature_extractor(window, sr=sample_rate)
             if is_silent:
                 probabilities.append(0.0)
-                continue
-
-            model_input = pd.DataFrame([features])[feature_columns]
-            if hasattr(model, "predict_proba"):
-                sawmill_probability = float(model.predict_proba(model_input)[0][1])
             else:
-                prediction = int(model.predict(model_input)[0])
-                sawmill_probability = 1.0 if prediction == 1 else 0.0
-            probabilities.append(sawmill_probability)
+                probabilities.append(None)
+                non_silent_indices.append(idx)
+                feature_rows.append(features)
+
+        if feature_rows:
+            model_input = pd.DataFrame(feature_rows)[feature_columns]
+            if hasattr(model, "predict_proba"):
+                batch_probs = model.predict_proba(model_input)[:, 1]
+            else:
+                batch_preds = model.predict(model_input)
+                batch_probs = [1.0 if int(p) == 1 else 0.0 for p in batch_preds]
+            for idx, prob in zip(non_silent_indices, batch_probs):
+                probabilities[idx] = float(prob)
 
         average_probability = float(np.mean(probabilities))
         sawmill_percent = round(average_probability * 100, 1)

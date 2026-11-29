@@ -497,6 +497,81 @@
             min-height: 32px;
         }
 
+        .mic-device-box {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            background: var(--bg-inset);
+            padding: 12px 14px;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--border-subtle);
+        }
+
+        .mic-select-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .mic-select-row label {
+            font-size: 0.82rem;
+            color: var(--text-secondary);
+            font-weight: 500;
+            white-space: nowrap;
+        }
+
+        .mic-select {
+            flex: 1;
+            min-width: 180px;
+            min-height: 38px;
+            padding: 6px 10px;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--border-medium);
+            background: var(--bg-surface);
+            color: var(--text-primary);
+            font-family: var(--font-main);
+            font-size: 0.84rem;
+        }
+
+        .mic-filter-toggle {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+        }
+
+        .mic-filter-toggle input[type="checkbox"] {
+            width: 16px;
+            height: 16px;
+            accent-color: var(--border-focus);
+        }
+
+        .audio-check-box {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            background: var(--bg-inset);
+            padding: 10px 14px;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--border-subtle);
+        }
+
+        .audio-check-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        .audio-check-row audio {
+            width: 100%;
+            height: 34px;
+            margin-top: 4px;
+        }
+
         /* TIMELINE CHART SVG */
         .chart-wrapper {
             background: var(--bg-inset);
@@ -643,7 +718,7 @@
                 <!-- AUDIO LEVEL METER (RMS) -->
                 <div class="level-meter-wrapper">
                     <div class="level-labels">
-                        <span>Intensitas Suara (RMS)</span>
+                        <span>Intensitas Suara (RMS) · <strong id="micQualityText" style="color: var(--text-muted); font-weight: 600;">Siaga</strong></span>
                         <span id="rmsText">0.0000</span>
                     </div>
                     <div class="level-bar-track" role="meter" aria-label="Level RMS Audio" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -651,11 +726,25 @@
                     </div>
                 </div>
 
+                <!-- PILIHAN PERANGKAT MIKROFON & FILTER -->
+                <div class="mic-device-box">
+                    <div class="mic-select-row">
+                        <label for="micSelect">Perangkat Mic:</label>
+                        <select id="micSelect" class="mic-select" aria-label="Pilih perangkat mikrofon">
+                            <option value="">Mikrofon Default Sistem</option>
+                        </select>
+                    </div>
+                    <label class="mic-filter-toggle" for="rawMicToggle">
+                        <input type="checkbox" id="rawMicToggle" checked>
+                        <span>Mode Audio Mentah (matikan peredam bising OS agar suara mesin utuh)</span>
+                    </label>
+                </div>
+
                 <!-- SENSITIVITAS / SOFTWARE GAIN -->
                 <div class="gain-control">
                     <label for="gainSlider">Sensitivitas Mikrofon:</label>
-                    <input type="range" id="gainSlider" min="1" max="5" step="0.5" value="2.5" aria-valuemin="1" aria-valuemax="5" aria-valuenow="2.5">
-                    <span id="gainValue" style="font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-primary);">2.5x</span>
+                    <input type="range" id="gainSlider" min="0.5" max="5" step="0.5" value="1.0" aria-valuemin="0.5" aria-valuemax="5" aria-valuenow="1.0">
+                    <span id="gainValue" style="font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-primary);">1.0x</span>
                 </div>
 
                 <!-- KONTROL UTAMA -->
@@ -677,6 +766,17 @@
                         </span>
                         <span>Reset Status</span>
                     </button>
+                    <button id="btnPlayLastMic" class="btn-action btn-secondary" type="button" aria-label="Dengarkan 2.5 detik audio terakhir dari mikrofon">
+                        <span>Dengar Audio Mic (2.5s)</span>
+                    </button>
+                </div>
+
+                <!-- CEK KEJERNIHAN REKAMAN SERVER -->
+                <div id="micPlaybackBox" class="audio-check-box" style="display: none;">
+                    <div class="audio-check-row">
+                        <span style="font-size: 0.8rem; color: var(--text-secondary);">Audio yang diterima server (22.050 Hz, sudah difilter 80 Hz):</span>
+                    </div>
+                    <audio id="micPlaybackAudio" controls></audio>
                 </div>
 
                 <!-- PANDUAN PENGUJIAN -->
@@ -699,7 +799,7 @@
                         </svg>
                         Klasifikasi &amp; Stabilisasi
                     </h2>
-                    <div class="panel-header-badge">Model: Random Forest</div>
+                    <div class="panel-header-badge">Model: {{ model_name|default('SVM (SVC)') }}</div>
                 </div>
 
                 <!-- PREDIKSI TERSTABILKAN (HERO BANNER) -->
@@ -800,14 +900,18 @@
         let audioContext = null;
         let mediaStream = null;
         let scriptProcessor = null;
+        let workletNode = null;
         let analyser = null;
         let isStreaming = false;
-        let softwareGain = 2.5;
+        let softwareGain = 1.0;
 
         // Buffer pengumpul audio (chunk dikirim setiap 500ms)
         let chunkBuffer = [];
         let chunkTimer = null;
+        let statePollTimer = null;
+        let isSendingChunk = false;
         const TARGET_SAMPLE_RATE = 22050;
+        let actualSampleRate = TARGET_SAMPLE_RATE;
 
         // Ikon Vektor SVG Bersih (Bebas Emoji sesuai aturan R-04)
         const ICONS = {
@@ -831,6 +935,12 @@
         const oscCtx = oscilloscope.getContext('2d');
         const rmsBar = document.getElementById('rmsBar');
         const rmsText = document.getElementById('rmsText');
+        const micQualityText = document.getElementById('micQualityText');
+        const micSelect = document.getElementById('micSelect');
+        const rawMicToggle = document.getElementById('rawMicToggle');
+        const btnPlayLastMic = document.getElementById('btnPlayLastMic');
+        const micPlaybackBox = document.getElementById('micPlaybackBox');
+        const micPlaybackAudio = document.getElementById('micPlaybackAudio');
         const gainSlider = document.getElementById('gainSlider');
         const gainValue = document.getElementById('gainValue');
 
@@ -873,52 +983,125 @@
             gainSlider.setAttribute('aria-valuenow', softwareGain.toFixed(1));
         });
 
+        // Daftar perangkat mikrofon yang tersedia
+        async function populateMicrophones() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+            try {
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const mics = devices.filter(d => d.kind === 'audioinput');
+                const prev = micSelect.value;
+                micSelect.innerHTML = '<option value="">Mikrofon Default Sistem</option>';
+                mics.forEach((mic, idx) => {
+                    const opt = document.createElement('option');
+                    opt.value = mic.deviceId;
+                    opt.text = mic.label || `Mikrofon ${idx + 1}`;
+                    micSelect.appendChild(opt);
+                });
+                if (prev && mics.some(m => m.deviceId === prev)) {
+                    micSelect.value = prev;
+                }
+            } catch (e) {
+                console.warn("Gagal membaca daftar mikrofon:", e);
+            }
+        }
+        populateMicrophones();
+
         // 1. Memulai Aliran Audio Mikrofon
         async function startStreaming() {
             try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    throw new Error("Akses mikrofon browser tidak tersedia. Gunakan http://localhost atau HTTPS.");
+                }
+
+                chunkBuffer = [];
                 audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: TARGET_SAMPLE_RATE });
                 if (audioContext.state === 'suspended') {
                     await audioContext.resume();
                 }
+                actualSampleRate = audioContext.sampleRate || TARGET_SAMPLE_RATE;
 
-                // Pengambilan mikrofon murni tanpa filter peredam bising OS
-                mediaStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                        echoCancellation: false,
-                        noiseSuppression: false,
-                        autoGainControl: false
-                    }
-                });
+                const useRaw = rawMicToggle.checked;
+                const audioConstraints = {
+                    channelCount: 1,
+                    echoCancellation: !useRaw,
+                    noiseSuppression: !useRaw,
+                    autoGainControl: !useRaw
+                };
+                if (micSelect.value) {
+                    audioConstraints.deviceId = { exact: micSelect.value };
+                }
+
+                mediaStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+                populateMicrophones();
 
                 const source = audioContext.createMediaStreamSource(mediaStream);
                 analyser = audioContext.createAnalyser();
                 analyser.fftSize = 512;
                 source.connect(analyser);
 
-                scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
-                scriptProcessor.onaudioprocess = (e) => {
-                    if (!isStreaming) return;
-                    const inputChannel = e.inputBuffer.getChannelData(0);
-                    const boosted = new Float32Array(inputChannel.length);
-                    for (let i = 0; i < inputChannel.length; i++) {
-                        boosted[i] = Math.max(-1.0, Math.min(1.0, inputChannel[i] * softwareGain));
+                // Gunakan AudioWorklet jika tersedia agar audio mic tidak putus-putus
+                let workletStarted = false;
+                if (audioContext.audioWorklet && window.Blob && window.URL) {
+                    try {
+                        const processorCode = `
+                            class MicCaptureProcessor extends AudioWorkletProcessor {
+                                process(inputs) {
+                                    const input = inputs[0];
+                                    if (input && input[0] && input[0].length > 0) {
+                                        this.port.postMessage(new Float32Array(input[0]));
+                                    }
+                                    return true;
+                                }
+                            }
+                            registerProcessor('mic-capture-processor', MicCaptureProcessor);
+                        `;
+                        const blobUrl = URL.createObjectURL(new Blob([processorCode], { type: 'application/javascript' }));
+                        await audioContext.audioWorklet.addModule(blobUrl);
+                        URL.revokeObjectURL(blobUrl);
+                        workletNode = new AudioWorkletNode(audioContext, 'mic-capture-processor');
+                        workletNode.port.onmessage = (event) => {
+                            if (!isStreaming) return;
+                            const inputChannel = event.data;
+                            const boosted = new Float32Array(inputChannel.length);
+                            for (let i = 0; i < inputChannel.length; i++) {
+                                boosted[i] = Math.max(-1.0, Math.min(1.0, inputChannel[i] * softwareGain));
+                            }
+                            chunkBuffer.push(boosted);
+                        };
+                        source.connect(workletNode);
+                        workletNode.connect(audioContext.destination);
+                        workletStarted = true;
+                    } catch (workletErr) {
+                        console.warn("AudioWorklet fallback ke ScriptProcessor:", workletErr);
                     }
-                    chunkBuffer.push(boosted);
-                };
+                }
 
-                source.connect(scriptProcessor);
-                scriptProcessor.connect(audioContext.destination);
+                if (!workletStarted) {
+                    scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+                    scriptProcessor.onaudioprocess = (e) => {
+                        if (!isStreaming) return;
+                        const inputChannel = e.inputBuffer.getChannelData(0);
+                        const boosted = new Float32Array(inputChannel.length);
+                        for (let i = 0; i < inputChannel.length; i++) {
+                            boosted[i] = Math.max(-1.0, Math.min(1.0, inputChannel[i] * softwareGain));
+                        }
+                        chunkBuffer.push(boosted);
+                    };
+                    source.connect(scriptProcessor);
+                    scriptProcessor.connect(audioContext.destination);
+                }
 
                 isStreaming = true;
                 btnToggleStreaming.classList.add('streaming');
                 btnIcon.innerHTML = ICONS.stop;
                 btnLabel.innerText = 'Hentikan Monitoring';
                 streamDot.className = 'indicator-dot active';
-                streamStatusText.innerText = 'Streaming Aktif (22.050 Hz)';
+                streamStatusText.innerText = `Streaming Aktif (${actualSampleRate.toLocaleString('id-ID')} Hz)`;
                 micInfo.innerText = 'MIKROFON AKTIF';
 
                 drawVisualizer();
                 chunkTimer = setInterval(sendAudioChunkToServer, 500);
+                statePollTimer = setInterval(pollLiveState, 500);
 
             } catch (err) {
                 console.error("Gagal mengakses mikrofon:", err);
@@ -930,7 +1113,16 @@
         function stopStreaming() {
             isStreaming = false;
             clearInterval(chunkTimer);
+            clearInterval(statePollTimer);
+            chunkTimer = null;
+            statePollTimer = null;
+            chunkBuffer = [];
+            isSendingChunk = false;
 
+            if (workletNode) {
+                workletNode.disconnect();
+                workletNode = null;
+            }
             if (scriptProcessor) {
                 scriptProcessor.disconnect();
                 scriptProcessor = null;
@@ -950,6 +1142,8 @@
             streamDot.className = 'indicator-dot';
             streamStatusText.innerText = 'Streaming Nonaktif';
             micInfo.innerText = 'MIC SIAGA';
+            micQualityText.innerText = 'Siaga';
+            micQualityText.style.color = 'var(--text-muted)';
         }
 
         btnToggleStreaming.addEventListener('click', () => {
@@ -997,8 +1191,9 @@
 
         // 3. Pengiriman Potongan Audio ke Server Flask
         async function sendAudioChunkToServer() {
-            if (!isStreaming || chunkBuffer.length === 0) return;
+            if (!isStreaming || isSendingChunk || chunkBuffer.length === 0) return;
 
+            isSendingChunk = true;
             const buffersToProcess = [...chunkBuffer];
             chunkBuffer = [];
 
@@ -1010,7 +1205,7 @@
                 offset += b.length;
             }
 
-            const wavBlob = encodeWAV16Bit(merged, TARGET_SAMPLE_RATE);
+            const wavBlob = encodeWAV16Bit(merged, actualSampleRate);
             const formData = new FormData();
             formData.append('audio', wavBlob, 'chunk.wav');
 
@@ -1025,6 +1220,20 @@
                 }
             } catch (err) {
                 console.warn("Kesalahan pengiriman audio chunk:", err);
+            } finally {
+                isSendingChunk = false;
+            }
+        }
+
+        async function pollLiveState() {
+            if (!isStreaming) return;
+            try {
+                const response = await fetch('/api/live_state');
+                if (!response.ok) return;
+                const data = await response.json();
+                updateDashboardUI(data);
+            } catch (err) {
+                console.warn("Kesalahan polling status live:", err);
             }
         }
 
@@ -1032,6 +1241,7 @@
         function updateDashboardUI(data) {
             const stbl = data.stable_prediction;
             const inst = data.instant_prediction;
+            const isWaiting = (!stbl || stbl === 'Menunggu...');
             const isSawmil = (stbl === 'Sawmill');
             const conf = data.confidence;
             const pSaw = data.prob_sawmil;
@@ -1040,15 +1250,27 @@
             const isSilent = data.is_silent;
 
             // Banner Prediksi Utama
-            stableBanner.className = 'prediction-hero-box ' + (isSawmil ? 'sawmil' : 'nonsawmil');
-            stableIcon.innerHTML = isSawmil ? ICONS.sawmil : ICONS.nonsawmil;
-            stableLabel.innerText = isSawmil ? 'Suara Sawmill (Mesin Gergaji)' : 'Suara Non-Sawmill (Lingkungan)';
-            stableLabel.style.color = isSawmil ? '#fca5a5' : '#6ee7b7';
-            stableSub.innerHTML = `Tingkat Keyakinan: <span>${conf}%</span>`;
+            if (isWaiting) {
+                stableBanner.className = 'prediction-hero-box';
+                stableIcon.innerHTML = ICONS.idle;
+                stableLabel.innerText = data.model_ready === false
+                    ? 'Menyiapkan Model & Ekstraktor Audio...'
+                    : 'Menunggu Audio...';
+                stableLabel.style.color = 'var(--text-secondary)';
+                stableSub.innerHTML = 'Tingkat Keyakinan: <span>0.0%</span>';
+                instantLabel.innerText = '-';
+                instantLabel.style.color = 'var(--text-muted)';
+            } else {
+                stableBanner.className = 'prediction-hero-box ' + (isSawmil ? 'sawmil' : 'nonsawmil');
+                stableIcon.innerHTML = isSawmil ? ICONS.sawmil : ICONS.nonsawmil;
+                stableLabel.innerText = isSawmil ? 'Suara Sawmill (Mesin Gergaji)' : 'Suara Non-Sawmill (Lingkungan)';
+                stableLabel.style.color = isSawmil ? '#fca5a5' : '#6ee7b7';
+                stableSub.innerHTML = `Tingkat Keyakinan: <span>${conf}%</span>`;
 
-            // Badges Prediksi Instan & Kondisi Akustik
-            instantLabel.innerText = inst;
-            instantLabel.style.color = (inst === 'Sawmill') ? '#fca5a5' : '#6ee7b7';
+                // Badges Prediksi Instan
+                instantLabel.innerText = inst;
+                instantLabel.style.color = (inst === 'Sawmill') ? '#fca5a5' : '#6ee7b7';
+            }
 
             if (isSilent) {
                 acousticStateLabel.innerText = 'Hening / Senyap';
@@ -1079,8 +1301,19 @@
             barSaw.style.width = `${pSaw}%`;
             barNon.style.width = `${pNon}%`;
 
-            // RMS Meter
+            // RMS Meter & Kualitas Sinyal Mic
             rmsText.innerText = rms.toFixed(4);
+            const peakVal = data.peak || 0;
+            if (peakVal >= 0.98) {
+                micQualityText.innerText = 'Clipping / Pecah (Turunkan Gain)';
+                micQualityText.style.color = '#ef4444';
+            } else if (isSilent) {
+                micQualityText.innerText = 'Terlalu Pelan / Hening';
+                micQualityText.style.color = '#f59e0b';
+            } else {
+                micQualityText.innerText = 'Normal / Jelas';
+                micQualityText.style.color = '#10b981';
+            }
             const meterPct = Math.min(100, Math.round((rms / 0.15) * 100));
             rmsBar.style.width = `${meterPct}%`;
             const meterEl = rmsBar.parentElement;
@@ -1096,15 +1329,29 @@
                 valBandwidth.innerText = `${data.stats.bandwidth} Hz`;
             }
 
-            // Data Titik Timeline
-            timelineData.push(pSaw);
-            if (timelineData.length > 30) timelineData.shift();
+            // Data Titik Timeline (sinkron dari server jika tersedia)
+            if (Array.isArray(data.history)) {
+                timelineData = data.history.map(item => item.prob_sawmil);
+            } else if (!isWaiting) {
+                timelineData.push(pSaw);
+                if (timelineData.length > 30) timelineData.shift();
+            }
             renderTimelineChart();
         }
 
         // 5. Render Grafik SVG Timeline Probabilitas
         function renderTimelineChart() {
-            if (timelineData.length < 2) return;
+            if (timelineData.length === 0) {
+                chartPath.setAttribute('d', 'M 0 80 L 300 80');
+                chartLatestVal.innerText = '0.0%';
+                return;
+            }
+            if (timelineData.length < 2) {
+                const y = 80 - (timelineData[0] / 100) * 80;
+                chartPath.setAttribute('d', `M 0 ${y} L 300 ${y}`);
+                chartLatestVal.innerText = `${timelineData[0]}%`;
+                return;
+            }
             const w = 300;
             const h = 80;
             const step = w / (Math.max(timelineData.length - 1, 1));
@@ -1156,7 +1403,25 @@
             oscCtx.stroke();
         }
 
-        // 7. Tombol Reset Status
+        // 7. Tombol Cek Audio Mic dari Server
+        btnPlayLastMic.addEventListener('click', async () => {
+            try {
+                const res = await fetch('/api/last_audio_wav?t=' + Date.now());
+                if (!res.ok) {
+                    alert('Belum ada audio yang masuk ke server. Mulai monitoring dulu sekitar 2-3 detik.');
+                    return;
+                }
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                micPlaybackBox.style.display = 'flex';
+                micPlaybackAudio.src = url;
+                await micPlaybackAudio.play();
+            } catch (e) {
+                console.error("Gagal memutar audio mic:", e);
+            }
+        });
+
+        // 8. Tombol Reset Status
         btnResetState.addEventListener('click', async () => {
             try {
                 await fetch('/api/reset', { method: 'POST' });
@@ -1178,6 +1443,10 @@
                 probNonText.innerText = '100.0%';
                 rmsText.innerText = '0.0000';
                 rmsBar.style.width = '0%';
+                micQualityText.innerText = 'Siaga';
+                micQualityText.style.color = 'var(--text-muted)';
+                micPlaybackBox.style.display = 'none';
+                micPlaybackAudio.removeAttribute('src');
                 valCentroid.innerText = '- Hz';
                 valRolloff.innerText = '- Hz';
                 valZCR.innerText = '-';

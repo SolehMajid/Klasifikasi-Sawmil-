@@ -14,7 +14,8 @@ import librosa
 import joblib
 import requests
 from dotenv import load_dotenv
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, render_template, request, jsonify, Response
+from scipy.signal import butter, sosfilt, sosfilt_zi
 from upload_classifier import create_upload_blueprint
 
 # Muat variabel environment dari .env jika ada
@@ -164,6 +165,7 @@ class AudioRingBuffer:
         self.buffer = np.zeros(max_samples, dtype=np.float32)
         self.lock = threading.Lock()
         self.samples_written = 0
+        self.reset_generation = 0
 
     def append(self, samples):
         with self.lock:
@@ -177,12 +179,13 @@ class AudioRingBuffer:
 
     def get_window(self):
         with self.lock:
-            return self.buffer.copy(), self.samples_written
+            return self.buffer.copy(), self.samples_written, self.reset_generation
 
     def reset(self):
         with self.lock:
             self.buffer.fill(0)
             self.samples_written = 0
+            self.reset_generation += 1
 
 ring_buffer = AudioRingBuffer(WINDOW_SAMPLES)
 
@@ -191,7 +194,7 @@ class DetectionStabilizer:
     Stabilisasi prediksi menggunakan Moving Average dan Hysteresis Threshold.
     Menghilangkan pergantian label cepat (flicker).
     """
-    def __init__(self, history_size=6, sawmil_thresh=0.55, nonsawmil_thresh=0.45):
+    def __init__(self, history_size=4, sawmil_thresh=0.55, nonsawmil_thresh=0.45):
         self.history_size = history_size
         self.sawmil_thresh = sawmil_thresh
         self.nonsawmil_thresh = nonsawmil_thresh
@@ -206,6 +209,7 @@ class DetectionStabilizer:
                 # Suara hening otomatis Non-Sawmill
                 self.prob_history.append(0.0)
                 self.stable_label = "Non-Sawmill"
+                self.stable_counter = 0
                 return "Non-Sawmill", "Non-Sawmill", 0.0, 0.0
 
             self.prob_history.append(raw_prob_sawmil)
@@ -246,6 +250,7 @@ stabilizer = DetectionStabilizer()
 # State Terkini Sistem untuk Monitoring Dashboard
 system_state = {
     'status': 'Siaga',
+    'model_ready': False,
     'mic_active': False,
     'source': 'Browser Mic',
     'instant_prediction': 'Menunggu...',
@@ -256,6 +261,7 @@ system_state = {
     'sawmill_duration': 0.0,
     'wa_status': 'Siaga',
     'rms': 0.0,
+    'peak': 0.0,
     'is_silent': True,
     'stats': {
         'centroid': 0.0,
@@ -268,52 +274,87 @@ system_state = {
 }
 state_lock = threading.Lock()
 
+# Filter pembersih sinyal mikrofon live (DC removal + High-pass 80 Hz stateful)
+MIC_HP_SOS = butter(4, 80.0, btype='highpass', fs=SAMPLE_RATE, output='sos')
+mic_filter_zi = np.zeros_like(sosfilt_zi(MIC_HP_SOS))
+mic_filter_lock = threading.Lock()
+
+def preprocess_mic_chunk(y):
+    """Menghilangkan DC offset dan dengung frekuensi rendah (<80 Hz) dari mikrofon."""
+    global mic_filter_zi
+    y_dc = y - float(np.mean(y))
+    with mic_filter_lock:
+        y_clean, mic_filter_zi = sosfilt(MIC_HP_SOS, y_dc, zi=mic_filter_zi)
+    return y_clean.astype(np.float32)
+
+def reset_mic_filter():
+    global mic_filter_zi
+    with mic_filter_lock:
+        mic_filter_zi = np.zeros_like(sosfilt_zi(MIC_HP_SOS))
+
 # ==============================================================================
 # 3. EKSTRAKSI FITUR DENGAN NORMALISASI ADAPTIF (AGC)
 # ==============================================================================
-def extract_features_sliding(y, sr=SAMPLE_RATE, n_mfcc=20):
+def extract_features_sliding(y, sr=SAMPLE_RATE, n_mfcc=20, robust_agc=False):
     """
-    Ekstraksi 74 fitur Librosa dengan normalisasi adaptif.
+    Ekstraksi 74 fitur Librosa dengan normalisasi adaptif dan STFT bersama.
     Memastikan suara HP / mic jauh tetap terdeteksi konsisten sesuai skala training.
     """
+    if robust_agc:
+        y = y - float(np.mean(y))
+
     # 1. Hitung RMS murni sebelum normalisasi
     raw_rms = float(np.sqrt(np.mean(y**2)))
     is_silent = (raw_rms < SILENCE_THRESHOLD)
 
     # 2. Normalisasi Puncak (AGC) agar perbedaan jarak HP / volume speaker tidak merusak MFCC
-    max_amp = float(np.max(np.abs(y)))
-    if max_amp > 1e-4:
-        # Penskalaan ke nominal level ~0.7 (sesuai amplitudo rata-rata dataset MP3)
-        y_proc = (y / max_amp) * 0.70
+    if robust_agc:
+        ref_amp = float(np.percentile(np.abs(y), 99.5))
+        if ref_amp <= 1e-4:
+            ref_amp = float(np.max(np.abs(y)))
+        if ref_amp > 1e-4:
+            y_proc = np.clip((y / ref_amp) * 0.70, -1.0, 1.0).astype(np.float32)
+        else:
+            y_proc = y + np.random.normal(0, 1e-6, size=len(y)).astype(np.float32)
     else:
-        y_proc = y + np.random.normal(0, 1e-6, size=len(y)).astype(np.float32)
+        max_amp = float(np.max(np.abs(y)))
+        if max_amp > 1e-4:
+            # Penskalaan ke nominal level ~0.7 (sesuai amplitudo rata-rata dataset MP3)
+            y_proc = (y / max_amp) * 0.70
+        else:
+            y_proc = y + np.random.normal(0, 1e-6, size=len(y)).astype(np.float32)
 
     features = {}
 
+    # Hitung STFT sekali lalu pakai ulang untuk semua fitur spektral (identik secara numerik)
+    S_mag = np.abs(librosa.stft(y_proc))
+    S_pow = S_mag ** 2
+
     # 1. MFCC (20 Koefisien)
-    mfcc = librosa.feature.mfcc(y=y_proc, sr=sr, n_mfcc=n_mfcc)
+    mel_spec = librosa.feature.melspectrogram(S=S_pow, sr=sr)
+    mfcc = librosa.feature.mfcc(S=librosa.power_to_db(mel_spec), sr=sr, n_mfcc=n_mfcc)
     for i in range(n_mfcc):
         features[f'mfcc_{i+1}_mean'] = float(np.mean(mfcc[i]))
         features[f'mfcc_{i+1}_std'] = float(np.std(mfcc[i]))
 
     # 2. Chroma STFT (12 Nada)
-    chroma = librosa.feature.chroma_stft(y=y_proc, sr=sr)
+    chroma = librosa.feature.chroma_stft(S=S_pow, sr=sr)
     for i in range(chroma.shape[0]):
         features[f'chroma_{i+1}_mean'] = float(np.mean(chroma[i]))
         features[f'chroma_{i+1}_std'] = float(np.std(chroma[i]))
 
     # 3. Spectral Centroid
-    spec_cent = librosa.feature.spectral_centroid(y=y_proc, sr=sr)
+    spec_cent = librosa.feature.spectral_centroid(S=S_mag, sr=sr)
     features['spectral_centroid_mean'] = float(np.mean(spec_cent))
     features['spectral_centroid_std'] = float(np.std(spec_cent))
 
     # 4. Spectral Bandwidth
-    spec_bw = librosa.feature.spectral_bandwidth(y=y_proc, sr=sr)
+    spec_bw = librosa.feature.spectral_bandwidth(S=S_mag, sr=sr)
     features['spectral_bandwidth_mean'] = float(np.mean(spec_bw))
     features['spectral_bandwidth_std'] = float(np.std(spec_bw))
 
     # 5. Spectral Rolloff
-    spec_rolloff = librosa.feature.spectral_rolloff(y=y_proc, sr=sr)
+    spec_rolloff = librosa.feature.spectral_rolloff(S=S_mag, sr=sr)
     features['spectral_rolloff_mean'] = float(np.mean(spec_rolloff))
     features['spectral_rolloff_std'] = float(np.std(spec_rolloff))
 
@@ -341,7 +382,27 @@ app.register_blueprint(create_upload_blueprint(
 # ==============================================================================
 # 4. INFERENCE PIPELINE TERPISAH (NON-BLOCKING)
 # ==============================================================================
-inference_queue = queue.Queue(maxsize=3)
+inference_queue = queue.Queue(maxsize=2)
+
+def warmup_pipeline():
+    """Warmup modul librosa/numba & pipeline ML agar inferensi live tidak macet di awal."""
+    try:
+        t0 = time.time()
+        dummy = np.random.randn(WINDOW_SAMPLES).astype(np.float32) * 0.05
+        feats, _, _ = extract_features_sliding(dummy, sr=SAMPLE_RATE)
+        if model is not None:
+            df_in = pd.DataFrame([feats])[FEATURE_COLUMNS]
+            if hasattr(model, 'predict_proba'):
+                model.predict_proba(df_in)
+            else:
+                model.predict(df_in)
+        with state_lock:
+            system_state['model_ready'] = True
+        print(f"[INFO] Warmup librosa & model selesai dalam {time.time() - t0:.2f}s", flush=True)
+    except Exception as e:
+        print(f"[WARN] Warmup gagal: {e}", flush=True)
+        with state_lock:
+            system_state['model_ready'] = True
 
 def run_inference_on_window(audio_window):
     """Menjalankan ekstraksi fitur dan prediksi pada 1 window audio 2.5 detik."""
@@ -351,7 +412,9 @@ def run_inference_on_window(audio_window):
 
     try:
         t_start = time.time()
-        features_dict, raw_rms, is_silent = extract_features_sliding(audio_window, sr=SAMPLE_RATE)
+        features_dict, raw_rms, is_silent = extract_features_sliding(
+            audio_window, sr=SAMPLE_RATE, robust_agc=True
+        )
 
         if is_silent:
             raw_sawmil_prob = 0.0
@@ -428,12 +491,13 @@ def run_inference_on_window(audio_window):
 
 def inference_worker_thread():
     """Worker background agar proses inferensi tidak memblokir streaming audio."""
+    warmup_pipeline()
     while True:
         try:
             window = inference_queue.get()
             run_inference_on_window(window)
             inference_queue.task_done()
-        except Exception as e:
+        except Exception:
             time.sleep(0.05)
 
 # Mulai worker thread inferensi saat startup
@@ -487,14 +551,26 @@ def stop_hardware_microphone():
 # Periodic trigger loop untuk sliding window inferensi (tiap 0.5 detik)
 def sliding_window_timer_thread():
     last_samples_processed = 0
+    last_reset_gen = 0
     while True:
         time.sleep(HOP_DURATION)
-        window, current_samples = ring_buffer.get_window()
-        # Jika ada audio baru masuk (minimal hop_samples)
-        if current_samples - last_samples_processed >= (HOP_SAMPLES // 2) and current_samples >= (SAMPLE_RATE):
+        window, current_samples, reset_gen = ring_buffer.get_window()
+        if reset_gen != last_reset_gen:
+            last_samples_processed = 0
+            last_reset_gen = reset_gen
+        # Jika ada audio baru masuk (minimal hop_samples // 2) dan buffer minimal 1 detik
+        if current_samples - last_samples_processed >= (HOP_SAMPLES // 2) and current_samples >= SAMPLE_RATE:
             last_samples_processed = current_samples
-            if not inference_queue.full():
-                inference_queue.put(window)
+            if inference_queue.full():
+                try:
+                    inference_queue.get_nowait()
+                    inference_queue.task_done()
+                except queue.Empty:
+                    pass
+            try:
+                inference_queue.put_nowait(window)
+            except queue.Full:
+                pass
 
 timer_thread = threading.Thread(target=sliding_window_timer_thread, daemon=True)
 timer_thread.start()
@@ -502,9 +578,19 @@ timer_thread.start()
 # ==============================================================================
 # 6. FLASK ROUTE API
 # ==============================================================================
+def get_model_display_name():
+    if model is None:
+        return "Tidak Tersedia"
+    if hasattr(model, 'steps') and model.steps:
+        est_name = type(model.steps[-1][1]).__name__
+        if est_name == "SVC":
+            return "SVM (SVC)"
+        return est_name
+    return type(model).__name__
+
 @app.route('/')
 def index():
-    return render_template('index.html')
+    return render_template('index.html', model_name=get_model_display_name())
 
 @app.route('/api/stream_chunk', methods=['POST'])
 def stream_chunk():
@@ -533,13 +619,18 @@ def stream_chunk():
         if sr != SAMPLE_RATE:
             y = librosa.resample(y, orig_sr=sr, target_sr=SAMPLE_RATE)
 
+        chunk_peak = float(np.max(np.abs(y))) if len(y) > 0 else 0.0
+        y = preprocess_mic_chunk(y)
+
         # Masukkan ke RingBuffer
         ring_buffer.append(y)
 
         # Ambil state terkini
         with state_lock:
+            system_state['peak'] = round(chunk_peak, 4)
             resp_state = {
                 'success': True,
+                'model_ready': system_state['model_ready'],
                 'instant_prediction': system_state['instant_prediction'],
                 'stable_prediction': system_state['stable_prediction'],
                 'confidence': system_state['confidence'],
@@ -548,6 +639,7 @@ def stream_chunk():
                 'sawmill_duration': system_state.get('sawmill_duration', 0.0),
                 'wa_status': system_state.get('wa_status', 'Siaga'),
                 'rms': system_state['rms'],
+                'peak': system_state.get('peak', 0.0),
                 'is_silent': system_state['is_silent'],
                 'stats': system_state['stats'],
                 'last_updated': system_state['last_updated']
@@ -564,6 +656,7 @@ def get_live_state():
     with state_lock:
         data = {
             'status': system_state['status'],
+            'model_ready': system_state['model_ready'],
             'mic_active': system_state['mic_active'],
             'instant_prediction': system_state['instant_prediction'],
             'stable_prediction': system_state['stable_prediction'],
@@ -573,6 +666,7 @@ def get_live_state():
             'sawmill_duration': system_state.get('sawmill_duration', 0.0),
             'wa_status': system_state.get('wa_status', 'Siaga'),
             'rms': system_state['rms'],
+            'peak': system_state.get('peak', 0.0),
             'is_silent': system_state['is_silent'],
             'stats': system_state['stats'],
             'history': list(system_state['history_timeline']),
@@ -580,16 +674,39 @@ def get_live_state():
         }
     return jsonify(data)
 
+@app.route('/api/last_audio_wav', methods=['GET'])
+def get_last_audio_wav():
+    """Mengembalikan 2.5 detik audio terakhir di RingBuffer sebagai WAV untuk cek kejernihan mic."""
+    window, samples_written, _ = ring_buffer.get_window()
+    if samples_written == 0:
+        return jsonify({'success': False, 'error': 'Belum ada audio yang terekam'}), 404
+    bio = io.BytesIO()
+    sf.write(bio, window, SAMPLE_RATE, format='WAV', subtype='PCM_16')
+    bio.seek(0)
+    return Response(
+        bio.getvalue(),
+        mimetype='audio/wav',
+        headers={'Cache-Control': 'no-store'}
+    )
+
 @app.route('/api/reset', methods=['POST'])
 def reset_state():
     ring_buffer.reset()
+    reset_mic_filter()
     stabilizer.reset()
+    while not inference_queue.empty():
+        try:
+            inference_queue.get_nowait()
+            inference_queue.task_done()
+        except queue.Empty:
+            break
     with wa_lock:
         wa_state['sawmill_start_time'] = None
         wa_state['consecutive_seconds'] = 0.0
         wa_state['alert_sent_for_session'] = False
         wa_state['last_status_message'] = 'Siaga'
     with state_lock:
+        system_state['status'] = 'Siaga'
         system_state['instant_prediction'] = 'Menunggu...'
         system_state['stable_prediction'] = 'Menunggu...'
         system_state['confidence'] = 0.0
@@ -598,6 +715,8 @@ def reset_state():
         system_state['sawmill_duration'] = 0.0
         system_state['wa_status'] = 'Siaga'
         system_state['rms'] = 0.0
+        system_state['peak'] = 0.0
+        system_state['is_silent'] = True
         system_state['history_timeline'].clear()
     return jsonify({'success': True, 'message': 'State berhasil direset'})
 

@@ -24,8 +24,8 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # Salin seluruh kode proyek ke dalam container
 COPY . /app/
 
-# Expose port aplikasi (Port 5000)
-EXPOSE 8024
+# Expose port aplikasi (Port 8051)
+EXPOSE 8051
 
 # Perintah menjalankan aplikasi web
 CMD ["python", "app.py"]

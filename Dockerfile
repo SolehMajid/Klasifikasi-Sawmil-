@@ -25,7 +25,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 COPY . /app/
 
 # Expose port aplikasi (Port 5000)
-EXPOSE 5000
+EXPOSE 8024
 
 # Perintah menjalankan aplikasi web
 CMD ["python", "app.py"]
